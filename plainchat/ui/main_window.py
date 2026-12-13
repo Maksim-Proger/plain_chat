@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
+import json
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Coroutine
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -20,6 +23,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -30,11 +34,28 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from plainchat.core.api import ApiError, list_models, make_client
+from plainchat.core.api import DEFAULT_BASE_URL, ApiError, list_models, make_client
 from plainchat.core.attachments import from_bytes, process_paths
+from plainchat.core.context import build_api_messages, tool_definitions
+from plainchat.core.folder_tools import is_inside
 from plainchat.core.keyvault import KeyVault
 from plainchat.core.store import Store
 from plainchat.core.turn import run_turn
+from plainchat.core.metering import (
+    BudgetError,
+    ExpenseTracker,
+    Rates,
+    TokenLimitExceeded,
+    estimate_cost,
+    estimate_request,
+)
+from plainchat.core.project_files import (
+    AUTO_SELECT_MAX_TOKENS,
+    load_project_files,
+    scan_directory,
+    select_relevant_files,
+)
+from plainchat.core.project_tree import ProjectTree
 
 from . import theme
 from .async_runner import AsyncRunner, Bridge
@@ -113,6 +134,8 @@ class Stream:
     chat: dict[str, Any]
     message: dict[str, Any]
     future: concurrent.futures.Future | None = None
+    compacting: bool = False
+    stop_requested: threading.Event = field(default_factory=threading.Event)
 
 
 class ChatRow(QWidget):
@@ -159,9 +182,15 @@ class MainWindow(QMainWindow):
         self.client = make_client()
 
         self.settings = store.get_settings()
-        self.has_key = bool(vault.read())
-        self.models: list[dict[str, Any]] = []
-        self.models_error = ""
+        profiles = deepcopy(self.settings.get("profiles") or {})
+        basic = profiles.setdefault("basic", {})
+        if not basic.get("model") and self.settings.get("model"):
+            basic["model"] = self.settings["model"]
+        self.settings["profiles"] = profiles
+        self._apply_theme_preferences()
+        self.has_keys = {slot: bool(vault.read(slot)) for slot in ("basic", "strong")}
+        self.models: dict[str, list[dict[str, Any]]] = {"basic": [], "strong": []}
+        self.models_errors: dict[str, str] = {"basic": "", "strong": ""}
         self.chat_index = store.list_chats()
         self.chat_cache: dict[str, dict[str, Any]] = {}
         self.drafts: dict[str, Draft] = {}
@@ -174,20 +203,49 @@ class MainWindow(QMainWindow):
         self._render_timer.timeout.connect(self._render_active_stream)
 
         self.setWindowTitle("PlainChat")
-        self.setMinimumSize(640, 480)
+        self.setMinimumSize(860, 480)
         self.setAcceptDrops(True)
         self._build_ui()
         self._restore_geometry()
+
+        self.expenses = ExpenseTracker(store.directory / "usage.jsonl")
+        self.project_context: dict[str, list[dict]] = {}
+        self.context_errors: dict[str, str] = {}
+        self.current_tokens = 0
+
+        self.estimate_timer = QTimer(self)
+        self.estimate_timer.setSingleShot(True)
+        self.estimate_timer.setInterval(200)
+        self.estimate_timer.timeout.connect(self._update_estimate)
 
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self.start_new_chat)
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._on_color_scheme_changed)
 
         self.chat = self._new_chat()
         self._show_chat(self.chat)
-        if self.has_key:
-            self._load_models()
+        for slot in ("basic", "strong"):
+            if self.has_keys[slot]:
+                self._load_models(slot)
 
     # --- Построение окна ---------------------------------------------------------------------
+
+    def _apply_theme_preferences(self) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        theme.apply_theme(
+            app,
+            self.settings.get("uiFont") or "segoe",
+            float(self.settings.get("uiScale", 1.0)),
+            float(self.settings.get("chatFontSize", 10.5)),
+        )
+
+    def _apply_scaled_sizes(self) -> None:
+        self.sidebar.setFixedWidth(theme.px(272))
+        self.project_tree.setMinimumHeight(theme.px(180))
+        self.composer.setMaximumWidth(theme.px(780))
+        self.chat_view.apply_scale()
+        self.model_picker.setFixedWidth(theme.px(420))
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -197,8 +255,9 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(0)
 
         sidebar = QFrame()
+        self.sidebar = sidebar
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(248)
+        sidebar.setFixedWidth(theme.px(272))
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(0)
@@ -220,6 +279,15 @@ class MainWindow(QMainWindow):
         self.chat_list.itemClicked.connect(self._on_chat_clicked)
         side.addWidget(self.chat_list, 1)
 
+        self.project_tree = ProjectTree()
+        self.project_tree.setMinimumHeight(theme.px(180))
+        side.addWidget(self.project_tree, 1)
+
+        self.project_tree.selection_changed.connect(self._project_selection)
+        self.project_tree.expand_requested.connect(self._project_expand)
+        self.project_tree.auto_select_requested.connect(self.auto_select_project_files)
+        self.project_tree.clear_requested.connect(self.clear_project_file_selection)
+
         self.settings_button = QPushButton("Настройки")
         self.settings_button.setObjectName("openSettings")
         self.settings_button.clicked.connect(self.open_settings)
@@ -236,11 +304,14 @@ class MainWindow(QMainWindow):
         topbar.setContentsMargins(10, 7, 10, 7)
         self.model_button = QPushButton("Выберите модель")
         self.model_button.setObjectName("modelButton")
+        self.model_button.setMaximumWidth(190)
         self.model_button.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.model_button.setIconSize(QSize(12, 12))
         self.model_button.clicked.connect(self.toggle_model_picker)
-        topbar.addWidget(self.model_button)
         topbar.addStretch(1)
+        self.stats_label = QLabel()
+        self.stats_label.setObjectName("requestEstimate")
+        topbar.addWidget(self.stats_label)
         main_layout.addLayout(topbar)
 
         self.chat_view = ChatView()
@@ -250,6 +321,7 @@ class MainWindow(QMainWindow):
         composer_row.setContentsMargins(24, 0, 24, 16)
         composer_row.addStretch(1)
         self.composer = Composer()
+        self.composer.insert_action_widget(0, self.model_button)
         composer_row.addWidget(self.composer, 100)
         composer_row.addStretch(1)
         main_layout.addLayout(composer_row)
@@ -262,6 +334,11 @@ class MainWindow(QMainWindow):
         self.composer.editor.textChanged.connect(self._update_send_state)
         self.composer.editor.files_pasted.connect(self.attach_paths)
         self.composer.editor.image_pasted.connect(self.attach_image)
+        self.composer.strong_toggled.connect(self._strong_toggled)
+        self.composer.compress_clicked.connect(self.compress_history)
+        self.composer.clear_clicked.connect(self.clear_history)
+        self.composer.thinking_changed.connect(self._chat_thinking_changed)
+        self.composer.approval_changed.connect(self._chat_approval_changed)
 
         self.model_picker = ModelPicker(self)
         self.model_picker.model_chosen.connect(self.choose_model)
@@ -280,7 +357,8 @@ class MainWindow(QMainWindow):
         self.composer.apply_icons()
 
     def _on_color_scheme_changed(self, _scheme: Qt.ColorScheme) -> None:
-        theme.apply_theme(QApplication.instance())
+        self._apply_theme_preferences()
+        self._apply_scaled_sizes()
         self._apply_icons()
         self.chat_view.rethemed()
         self._render_chat_list()
@@ -316,11 +394,16 @@ class MainWindow(QMainWindow):
     # --- Чаты --------------------------------------------------------------------------------
 
     def _new_chat(self) -> dict[str, Any]:
+        basic = (self.settings.get("profiles") or {}).get("basic") or {}
         return {
             "id": new_id(),
             "title": "Новый чат",
-            "model": self.settings.get("model"),
+            "model": basic.get("model") or self.settings.get("model"),
+            "profile": "basic",
+            "profileModels": {"basic": basic.get("model") or self.settings.get("model")},
             "folders": [],
+            "selectedFiles": [],
+            "summary": "",
             "messages": [],
             "createdAt": now_ms(),
             "updatedAt": now_ms(),
@@ -334,7 +417,15 @@ class MainWindow(QMainWindow):
 
     def _show_chat(self, chat: dict[str, Any]) -> None:
         self.chat = chat
+        chat.setdefault("profile", "basic")
+        chat.setdefault("profileModels", {})
+        if chat.get("model"):
+            chat["profileModels"].setdefault(chat["profile"], chat["model"])
+        chat.setdefault("selectedFiles", [])
+        chat.setdefault("summary", "")
         self.composer.editor.setPlainText(self._draft(chat["id"]).text)
+        self.project_tree.set_roots(list(chat["folders"]), list(chat["selectedFiles"]))
+        self._reload_project_context(chat["id"])
         self._render_all()
         self.composer.editor.setFocus()
 
@@ -396,6 +487,8 @@ class MainWindow(QMainWindow):
         self._render_messages()
         self._render_composer()
         self._render_model_button()
+        self._render_stats()
+        self.estimate_timer.start()
 
     def _render_chat_list(self) -> None:
         self.chat_list.clear()
@@ -413,10 +506,10 @@ class MainWindow(QMainWindow):
 
     def _render_messages(self) -> None:
         if self.chat["messages"]:
-            self.chat_view.show_messages(self.chat["messages"], self.retry_last)
-        elif not self.has_key:
+            self.chat_view.show_messages(self.chat["messages"], self.retry_last, self.continue_last)
+        elif not self.has_keys[self.chat.get("profile", "basic")]:
             self.chat_view.show_placeholder(
-                "Добро пожаловать", "Чтобы начать, укажите ключ ProxyAPI.", "Указать ключ", self.open_settings
+                "Добро пожаловать", "Чтобы начать, укажите ключ API активного профиля.", "Указать ключ", self.open_settings
             )
         else:
             self.chat_view.show_placeholder("Новый чат", "Напишите сообщение, прикрепите файл или подключите папку.")
@@ -443,18 +536,270 @@ class MainWindow(QMainWindow):
         for position, error in enumerate(draft.errors):
             chips.append(Chip(error, variant="error", on_remove=partial(self._remove_error, position)))
         self.composer.set_chips(chips)
+        self.composer.set_strong(chat.get("profile") == "strong")
+        self.composer.set_chat_controls(
+            chat.get("reasoningEffort") or "",
+            chat.get("agentMode") or self.settings.get("agentMode") or "ask",
+        )
         self._update_send_state()
 
     def _update_send_state(self) -> None:
         chat_id = self.chat["id"]
         can_send = bool(self.composer.editor.toPlainText().strip() or self._draft(chat_id).attachments)
         self.composer.set_send_state(streaming=chat_id in self.streams, can_send=can_send)
+        self.estimate_timer.start()
+
+    def _profile(self, chat: dict[str, Any] | None = None) -> dict[str, Any]:
+        chat = chat or self.chat
+        slot = chat.get("profile", "basic")
+        profile = deepcopy((self.settings.get("profiles") or {}).get(slot) or {})
+        saved_model = (chat.get("profileModels") or {}).get(slot)
+        if saved_model:
+            profile["model"] = saved_model
+        elif slot == "basic" and chat.get("model"):
+            profile["model"] = chat["model"]
+        elif not profile.get("model"):
+            profile["model"] = self.settings.get("model") if slot == "basic" else ""
+        profile["baseUrl"] = (profile.get("baseUrl") or self.base_url or DEFAULT_BASE_URL).rstrip("/")
+        return profile
+
+    def _project_expand(self, item: Any, root: str, relative: str) -> None:
+        self._run_async(
+            asyncio.to_thread(scan_directory, root, relative),
+            lambda entries: self.project_tree.populate(item, entries),
+            lambda _err: self.project_tree.populate(item, []),
+        )
+
+    def _project_selection(self, paths: list[str]) -> None:
+        self.chat["selectedFiles"] = paths
+        if self.chat["messages"]:
+            self._persist(self.chat)
+        self._reload_project_context(self.chat["id"])
+
+    def _auto_select_budget(self) -> int:
+        limit = int(self.settings.get("maxContextTokens", 60_000))
+        if limit <= 0:
+            return AUTO_SELECT_MAX_TOKENS
+        return max(1_000, min(AUTO_SELECT_MAX_TOKENS, int(limit * 0.7)))
+
+    def auto_select_project_files(
+        self, roots: list[str] | None = None, *, notify: bool = True
+    ) -> None:
+        chat = self.chat
+        chat_id = chat["id"]
+        roots = list(roots or chat["folders"])
+        if not roots:
+            if notify:
+                QMessageBox.information(self, "Автовыбор файлов", "Сначала подключите папку проекта.")
+            return
+
+        def done(paths: list[str]) -> None:
+            current = self.chat if self.chat["id"] == chat_id else self.chat_cache.get(chat_id)
+            if current is None:
+                return
+            selected = sorted({*(current.get("selectedFiles") or []), *paths})
+            current["selectedFiles"] = selected
+            if self.chat["id"] == chat_id:
+                self.project_tree.set_selected(selected)
+                self.estimate_timer.start()
+            if current["messages"]:
+                self._persist(current)
+            self._reload_project_context(chat_id)
+            if notify and not paths:
+                QMessageBox.information(
+                    self,
+                    "Автовыбор файлов",
+                    "Подходящие файлы не найдены или не поместились в бюджет контекста.",
+                )
+
+        def failed(err: Exception) -> None:
+            if notify:
+                QMessageBox.warning(self, "Автовыбор файлов", str(err))
+
+        self._run_async(
+            asyncio.to_thread(
+                select_relevant_files,
+                roots,
+                max_tokens=self._auto_select_budget(),
+            ),
+            done,
+            failed,
+        )
+
+    def clear_project_file_selection(self) -> None:
+        self.chat["selectedFiles"] = []
+        self.project_tree.set_selected([])
+        if self.chat["messages"]:
+            self._persist(self.chat)
+        self._reload_project_context(self.chat["id"])
+        self.estimate_timer.start()
+
+    def _has_selection_under(self, root: str) -> bool:
+        root_path = os.path.realpath(root)
+        return any(
+            is_inside(root_path, os.path.realpath(path))
+            for path in self.chat.get("selectedFiles") or []
+        )
+
+    def _reload_project_context(self, chat_id: str) -> None:
+        chat = self.chat if self.chat["id"] == chat_id else self.chat_cache.get(chat_id)
+        if chat is None:
+            return
+        paths = list(chat.get("selectedFiles") or [])
+        roots = list(chat["folders"])
+        self.project_context.pop(chat_id, None)
+        self.context_errors.pop(chat_id, None)
+        if not paths:
+            self.project_context[chat_id] = []
+            if self.chat["id"] == chat_id:
+                self.estimate_timer.start()
+            return
+
+        def done(files: list[dict[str, Any]]) -> None:
+            if chat.get("selectedFiles") != paths or chat["folders"] != roots:
+                return
+            errors = [f"{item['name']}: {item['error']}" for item in files if item.get("error")]
+            self.project_context[chat_id] = [item for item in files if not item.get("error")]
+            if errors:
+                self.context_errors[chat_id] = "\n".join(errors)
+            else:
+                self.context_errors.pop(chat_id, None)
+            if self.chat["id"] == chat_id:
+                self.estimate_timer.start()
+
+        def failed(err: Exception) -> None:
+            if chat.get("selectedFiles") != paths:
+                return
+            self.context_errors[chat_id] = str(err)
+            if self.chat["id"] == chat_id:
+                self.estimate_timer.start()
+
+        self._run_async(asyncio.to_thread(load_project_files, paths, roots), done, failed)
+
+    def _chat_thinking_changed(self, value: str) -> None:
+        self.chat["reasoningEffort"] = value
+        if self.chat["messages"]:
+            self._persist(self.chat)
+
+    def _chat_approval_changed(self, value: str) -> None:
+        self.chat["agentMode"] = value
+        if self.chat["messages"]:
+            self._persist(self.chat)
+
+    def _strong_toggled(self, strong: bool) -> None:
+        self.chat["profile"] = "strong" if strong else "basic"
+        self.chat["model"] = self._profile().get("model")
+        if self.chat["messages"]:
+            self._persist(self.chat)
+        self._render_all()
+        if not self.chat.get("model"):
+            self.toggle_model_picker(force_open=True)
+
+    def _request_parts(
+        self, history: list[dict[str, Any]], chat: dict[str, Any] | None = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        chat = chat or self.chat
+        profile = self._profile(chat)
+        use_cache = bool(profile.get("anthropicCache"))
+        messages = build_api_messages(
+            history,
+            self.settings.get("systemPrompt") or "",
+            chat["folders"],
+            files=self.project_context.get(chat["id"], []),
+            summary=chat.get("summary") or "",
+            anthropic_cache=use_cache,
+        )
+        return messages, tool_definitions(chat["folders"], use_cache, self.settings), profile
+
+    def _update_estimate(self) -> None:
+        if self._closed:
+            return
+        history = list(self.chat["messages"])
+        draft = self._draft(self.chat["id"])
+        text = self.composer.editor.toPlainText().strip()
+        if text or draft.attachments:
+            history.append({"id": "estimate", "role": "user", "text": text, "attachments": draft.attachments})
+        messages, tools, profile = self._request_parts(history)
+        self.current_tokens = estimate_request(messages, tools)
+        try:
+            estimate = estimate_cost(
+                self.current_tokens,
+                int(self.settings.get("maxOutputTokens", 4096)),
+                Rates.from_dict(profile.get("rates")),
+            )
+            cost = f" · ≈ {estimate.total_rub:.2f} ₽"
+        except BudgetError:
+            cost = " · тариф не задан"
+        if self.chat["id"] in self.context_errors:
+            cost = " · ошибка файла"
+        self.composer.set_estimate(f"~{self.current_tokens / 1000:.1f}k tok{cost}")
+        self._render_stats()
+
+    def _render_stats(self) -> None:
+        spent = self.expenses.snapshot()
+        cache = self.chat.get("cacheState", "none")
+        cache_text = {"hit": "кэш ✓", "write": "кэш ↑", "none": "без кэша"}.get(cache, "без кэша")
+        limit = int(self.settings.get("maxContextTokens", 60_000))
+        if limit > 0:
+            remaining = max(0, limit - self.current_tokens)
+            context = (
+                f"контекст ~{self.current_tokens / 1000:.1f}k / {limit / 1000:.0f}k · "
+                f"осталось ~{remaining / 1000:.1f}k"
+            )
+        else:
+            context = f"контекст ~{self.current_tokens / 1000:.1f}k · без лимита"
+        self.stats_label.setText(
+            f"{context} · сессия {spent['session']:.2f} ₽ · месяц {spent['month']:.2f} ₽ · {cache_text}"
+        )
+        self.stats_label.setToolTip(
+            "Текущий объём запроса, лимит контекста, остаток, расходы за сессию и месяц, состояние кэша"
+        )
+
+    def _approve(self, history: list[dict[str, Any]], chat: dict[str, Any]) -> bool | None:
+        messages, tools, profile = self._request_parts(history, chat)
+        tokens = estimate_request(messages, tools)
+        rates = Rates.from_dict(profile.get("rates"))
+        try:
+            self.expenses.preflight(tokens, rates, self.settings)
+            return False
+        except TokenLimitExceeded as err:
+            answer = QMessageBox.question(
+                self,
+                "Большой контекст",
+                f"{err}\nОтправить этот запрос с превышением лимита?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+            try:
+                self.expenses.preflight(tokens, rates, self.settings, True)
+            except BudgetError as budget_err:
+                QMessageBox.warning(self, "Отправка приостановлена", str(budget_err))
+                return None
+            return True
+        except BudgetError as err:
+            QMessageBox.warning(self, "Отправка приостановлена", str(err))
+            return None
 
     def _remove_folder(self, folder: str) -> None:
         self.chat["folders"] = [f for f in self.chat["folders"] if f != folder]
+        removed = os.path.realpath(folder)
+        for message in self.chat["messages"]:
+            if message.get("role") == "assistant" and removed in json.dumps(
+                message.get("exchange") or [], ensure_ascii=False
+            ):
+                message["excludedFromContext"] = True
+        roots = [os.path.realpath(item) for item in self.chat["folders"]]
+        self.chat["selectedFiles"] = [
+            path for path in self.chat.get("selectedFiles") or []
+            if any(is_inside(root, os.path.realpath(path)) for root in roots)
+        ]
+        self.project_tree.set_roots(list(self.chat["folders"]), list(self.chat["selectedFiles"]))
+        self._reload_project_context(self.chat["id"])
         if self.chat["messages"]:
             self._persist(self.chat)
-        self._render_composer()
+        self._render_all()
 
     def _remove_attachment(self, attachment_id: str) -> None:
         draft = self._draft(self.chat["id"])
@@ -481,59 +826,194 @@ class MainWindow(QMainWindow):
         text = self.composer.editor.toPlainText().strip()
         if not text and not draft.attachments:
             return
-        if not self.has_key:
+        if not self.has_keys[chat.get("profile", "basic")]:
             self.open_settings()
             return
-        if not chat.get("model"):
+        if not self._profile(chat).get("model"):
             self.toggle_model_picker(force_open=True)
+            return
+        if chat.get("selectedFiles") and (
+            chat["id"] not in self.project_context or chat["id"] in self.context_errors
+        ):
+            QMessageBox.warning(
+                self,
+                "Файлы не готовы",
+                self.context_errors.get(chat["id"], "Дождитесь загрузки выбранных файлов."),
+            )
             return
 
         message = {"id": new_id(), "role": "user", "text": text, "attachments": draft.attachments}
+        history = [*chat["messages"], message]
+        overflow = self._approve(history, chat)
+        if overflow is None:
+            return
         chat["messages"].append(message)
         if len(chat["messages"]) == 1:
             chat["title"] = chat_title(message)
         self.drafts.pop(chat["id"], None)
         self.composer.editor.clear()
-        self._start_turn(chat)
+        self._start_turn(chat, allow_token_overflow=overflow)
 
     def stop(self, chat_id: str) -> None:
         stream = self.streams.get(chat_id)
-        if stream and stream.future:
-            stream.future.cancel()
+        if stream:
+            stream.stop_requested.set()
+            if stream.future:
+                stream.future.cancel()
 
     def retry_last(self) -> None:
         chat = self.chat
         if chat["id"] in self.streams or not chat["messages"]:
             return
-        if not chat.get("model"):
+        if not self._profile(chat).get("model"):
             self.toggle_model_picker(force_open=True)
             return
-        if chat["messages"][-1]["role"] == "assistant":
-            chat["messages"].pop()
-        self._start_turn(chat)
-
-    def _start_turn(self, chat: dict[str, Any]) -> None:
+        if chat.get("selectedFiles") and (
+            chat["id"] not in self.project_context or chat["id"] in self.context_errors
+        ):
+            QMessageBox.warning(
+                self,
+                "Файлы не готовы",
+                self.context_errors.get(chat["id"], "Дождитесь загрузки выбранных файлов."),
+            )
+            return
         history = list(chat["messages"])
-        assistant = {"id": new_id(), "role": "assistant", "text": "", "tools": [], "model": chat["model"], "pending": True}
+        if history[-1]["role"] == "assistant":
+            previous = history[-1]
+            mutations = [
+                tool["label"] for tool in previous.get("tools") or []
+                if tool.get("mutating") and tool.get("status") in ("done", "running", "unknown")
+            ]
+            if mutations:
+                answer = QMessageBox.question(
+                    self,
+                    "Повтор после действий агента",
+                    "Предыдущий ход уже выполнял действия:\n- " + "\n- ".join(mutations)
+                    + "\n\nПовтор не отменяет их. Продолжить?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            history.pop()
+        overflow = self._approve(history, chat)
+        if overflow is None:
+            return
+        if len(chat["messages"]) != len(history):
+            chat["messages"].pop()
+        self._start_turn(chat, allow_token_overflow=overflow)
+
+    def continue_last(self) -> None:
+        chat = self.chat
+        if chat["id"] in self.streams or not chat["messages"]:
+            return
+        last = chat["messages"][-1]
+        if last["role"] != "assistant" or "упёрлась в лимит длины" not in (last.get("note") or ""):
+            return
+        if not self._profile(chat).get("model"):
+            self.toggle_model_picker(force_open=True)
+            return
+        if chat.get("selectedFiles") and (
+            chat["id"] not in self.project_context or chat["id"] in self.context_errors
+        ):
+            QMessageBox.warning(
+                self,
+                "Файлы не готовы",
+                self.context_errors.get(chat["id"], "Дождитесь загрузки выбранных файлов."),
+            )
+            return
+        message = {
+            "id": new_id(),
+            "role": "user",
+            "text": "Продолжи с места обрыва. Не повторяй уже сказанное и не читай файлы заново без необходимости.",
+            "attachments": [],
+        }
+        history = [*chat["messages"], message]
+        overflow = self._approve(history, chat)
+        if overflow is None:
+            return
+        chat["messages"].append(message)
+        self._start_turn(chat, allow_token_overflow=overflow)
+
+    def _approve_tool_call(self, name: str, label: str, arguments: str) -> bool:
+        if self._closed:
+            return False
+        done = threading.Event()
+        result = {"approved": False}
+
+        def ask() -> None:
+            if self._closed:
+                done.set()
+                return
+            details = arguments if len(arguments) <= 4000 else arguments[:4000] + "\n…"
+            answer = QMessageBox.question(
+                self,
+                "Действие агента",
+                f"{label}\n\nИнструмент: {name}\nАргументы:\n{details}\n\nРазрешить?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            result["approved"] = answer == QMessageBox.StandardButton.Yes
+            done.set()
+
+        self.bridge.post(ask)
+        if not done.wait(300):
+            return False
+        return result["approved"]
+
+    def _start_turn(self, chat: dict[str, Any], allow_token_overflow: bool = False) -> None:
+        history = list(chat["messages"])
+        profile = self._profile(chat)
+        assistant = {
+            "id": new_id(),
+            "role": "assistant",
+            "text": "",
+            "apiText": "",
+            "tools": [],
+            "exchange": [],
+            "model": profile["model"],
+            "pending": True,
+        }
         chat["messages"].append(assistant)
         stream = Stream(chat=chat, message=assistant)
         self.streams[chat["id"]] = stream
         if self.chat["id"] == chat["id"]:
-            self._render_messages()
-            self._render_composer()
+            self._render_all()
         self._persist(chat)
+        turn_settings = deepcopy(self.settings)
+        turn_settings["agentMode"] = chat.get("agentMode") or turn_settings.get("agentMode") or "ask"
+        reasoning_effort = (
+            chat.get("reasoningEffort")
+            or profile.get("reasoningEffort")
+            or turn_settings.get("reasoningEffort")
+            or ""
+        )
         stream.future = self.runner.submit(
             self._turn_task(
                 stream,
-                api_key=self.vault.read(),
-                model=chat["model"],
+                base_url=profile["baseUrl"],
+                api_key=self.vault.read(chat.get("profile", "basic")),
+                model=profile["model"],
                 history=history,
                 folders=list(chat["folders"]),
+                files=list(self.project_context.get(chat["id"], [])),
+                summary=chat.get("summary") or "",
                 system_prompt=self.settings.get("systemPrompt") or "",
+                anthropic_cache=bool(profile.get("anthropicCache")),
+                reasoning_effort=reasoning_effort,
+                approve_tool=self._approve_tool_call,
+                expenses=self.expenses,
+                rates=Rates.from_dict(profile.get("rates")),
+                settings=turn_settings,
+                chat_id=chat["id"],
+                allow_token_overflow=allow_token_overflow,
+                stopping=stream.stop_requested.is_set,
             )
         )
 
-    async def _turn_task(self, stream: Stream, *, api_key: str, **request: Any) -> None:
+    async def _turn_task(
+        self, stream: Stream, *, base_url: str, api_key: str, **request: Any
+    ) -> None:
         """Выполняется в фоновом потоке. С интерфейсом общается только через bridge."""
 
         def emit(event: dict[str, Any]) -> None:
@@ -542,11 +1022,11 @@ class MainWindow(QMainWindow):
         try:
             if not api_key:
                 raise ApiError("Сначала укажите ключ ProxyAPI в настройках.")
-            finish_reason = await run_turn(self.client, base_url=self.base_url, api_key=api_key, emit=emit, **request)
+            finish_reason = await run_turn(self.client, base_url=base_url, api_key=api_key, emit=emit, **request)
         except asyncio.CancelledError:
             self.bridge.post(partial(self._on_turn_finished, stream, stopped=True))
             raise
-        except ApiError as err:
+        except (ApiError, BudgetError) as err:
             self.bridge.post(partial(self._on_turn_finished, stream, error=str(err)))
         except Exception as err:  # noqa: BLE001 — любая поломка должна быть видна в чате, а не повесить его
             self.bridge.post(partial(self._on_turn_finished, stream, error=f"Непредвиденная ошибка: {err}"))
@@ -559,13 +1039,27 @@ class MainWindow(QMainWindow):
         message = stream.message
         if event["type"] == "text":
             message["text"] += event["text"]
+        elif event["type"] == "final_text":
+            message["apiText"] = event["text"]
         elif event["type"] == "tool":
             existing = next((tool for tool in message["tools"] if tool["id"] == event["id"]), None)
-            fields = {key: event.get(key) for key in ("id", "label", "status", "detail")}
+            fields = {key: event.get(key) for key in ("id", "label", "status", "detail", "mutating")}
             if existing:
                 existing.update(fields)
             else:
                 message["tools"].append(fields)
+        elif event["type"] == "exchange":
+            message["exchange"] = event["messages"]
+        elif event["type"] == "usage":
+            entry = event["entry"]
+            message.setdefault("usageEntries", []).append(entry)
+            message["costRub"] = message.get("costRub", 0) + entry["costRub"]
+            stream.chat["cacheState"] = entry["cache"]
+            self._render_stats()
+        if event["type"] in ("tool", "exchange", "usage"):
+            self._persist(stream.chat)
+        if event["type"] == "tool" and event.get("mutating") and event.get("status") in ("done", "error", "unknown"):
+            self._reload_project_context(stream.chat["id"])
         if self.chat["id"] == stream.chat["id"] and not self._render_timer.isActive():
             self._render_timer.start()
 
@@ -578,6 +1072,28 @@ class MainWindow(QMainWindow):
         del self.streams[chat["id"]]
         message = stream.message
         message["pending"] = False
+
+        if stream.compacting:
+            incomplete = finish_reason in ("length", "content_filter")
+            if error or stopped or incomplete or not message.get("text"):
+                chat["messages"] = [item for item in chat["messages"] if item is not message]
+                self._persist(chat)
+                self._render_all()
+                detail = error or ("Резюме неполное, исходная история сохранена." if incomplete else "Не удалось получить резюме.")
+                QMessageBox.warning(self, "Сжатие истории", detail)
+                return
+            chat["historyBackup"] = {
+                "messages": deepcopy([item for item in chat["messages"] if item is not message]),
+                "summary": chat.get("summary") or "",
+            }
+            chat["summary"] = message["text"]
+            message["note"] = "История сжата; исходник сохранён в historyBackup"
+            message["excludedFromContext"] = True
+            chat["messages"] = [message]
+            self._persist(chat)
+            self._render_all()
+            return
+
         if error:
             message["error"] = error
         elif stopped:
@@ -590,8 +1106,106 @@ class MainWindow(QMainWindow):
             message["error"] = "Модель вернула пустой ответ."
         if self.chat["id"] == chat["id"]:
             self.chat_view.refresh_message(message["id"])
-            self._render_composer()
+            self._render_all()
         self._persist(chat)
+
+    def compress_history(self) -> None:
+        chat = self.chat
+        if chat["id"] in self.streams or not chat["messages"]:
+            return
+        profile = deepcopy((self.settings.get("profiles") or {}).get("basic") or {})
+        profile.setdefault("model", self.settings.get("model") or "")
+        profile["baseUrl"] = (profile.get("baseUrl") or self.base_url).rstrip("/")
+        if not profile.get("model"):
+            QMessageBox.warning(self, "Сжатие истории", "Не выбрана основная модель.")
+            return
+        transcript_parts = []
+        for item in chat["messages"]:
+            part = f"{item['role']}:\n{item.get('text') or ''}"
+            for attachment in item.get("attachments") or []:
+                if attachment.get("text"):
+                    part += f"\n[Вложение {attachment['name']}]\n{attachment['text'][:4000]}"
+            for exchange_item in item.get("exchange") or []:
+                if exchange_item.get("role") == "tool":
+                    part += f"\n[Результат инструмента]\n{str(exchange_item.get('content') or '')[:2000]}"
+            transcript_parts.append(part)
+        transcript = "\n\n".join(transcript_parts)
+        history = [{"id": new_id(), "role": "user", "text": transcript, "attachments": []}]
+        system_prompt = (
+            "Сожми историю работы над кодом. Сохрани текущую задачу, принятые решения, "
+            "имена файлов, ограничения и незавершённые действия. Не выдумывай факты."
+        )
+        messages = build_api_messages(history, system_prompt)
+        rates = Rates.from_dict(profile.get("rates"))
+        overflow = False
+        try:
+            self.expenses.preflight(estimate_request(messages), rates, self.settings)
+        except TokenLimitExceeded as err:
+            answer = QMessageBox.question(
+                self,
+                "Большой контекст",
+                f"{err}\nВсё равно сжать историю?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overflow = True
+            try:
+                self.expenses.preflight(estimate_request(messages), rates, self.settings, True)
+            except BudgetError as budget_err:
+                QMessageBox.warning(self, "Сжатие приостановлено", str(budget_err))
+                return
+        except BudgetError as err:
+            QMessageBox.warning(self, "Сжатие приостановлено", str(err))
+            return
+
+        assistant = {
+            "id": new_id(), "role": "assistant", "text": "", "tools": [],
+            "model": profile["model"], "pending": True,
+        }
+        chat["messages"].append(assistant)
+        stream = Stream(chat=chat, message=assistant, compacting=True)
+        self.streams[chat["id"]] = stream
+        self._render_all()
+        self._persist(chat)
+        stream.future = self.runner.submit(
+            self._turn_task(
+                stream,
+                base_url=profile["baseUrl"],
+                api_key=self.vault.read("basic"),
+                model=profile["model"],
+                history=history,
+                folders=(),
+                files=(),
+                system_prompt=system_prompt,
+                tools_enabled=False,
+                expenses=self.expenses,
+                rates=rates,
+                settings=deepcopy(self.settings),
+                chat_id=chat["id"],
+                allow_token_overflow=overflow,
+                stopping=stream.stop_requested.is_set,
+            )
+        )
+
+    def clear_history(self) -> None:
+        if self.chat["id"] in self.streams or not self.chat["messages"]:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Очистить чат",
+            "Удалить историю сообщений? Выбранные файлы и папки останутся.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.chat["messages"] = []
+        self.chat["summary"] = ""
+        self.chat.pop("cacheState", None)
+        self._persist(self.chat)
+        self._render_all()
 
     # --- Вложения и папки --------------------------------------------------------------------
 
@@ -630,8 +1244,13 @@ class MainWindow(QMainWindow):
     def _add_folder(self, folder: str) -> None:
         if folder not in self.chat["folders"]:
             self.chat["folders"].append(folder)
+        self.project_tree.set_roots(list(self.chat["folders"]), list(self.chat.get("selectedFiles") or []))
+        self._reload_project_context(self.chat["id"])
         if self.chat["messages"]:
             self._persist(self.chat)
+        self._render_all()
+        if not self._has_selection_under(folder):
+            self.auto_select_project_files([folder], notify=False)
 
     def _add_results(self, chat_id: str, results: list[dict[str, Any]]) -> None:
         draft = self._draft(chat_id)
@@ -665,33 +1284,39 @@ class MainWindow(QMainWindow):
     # --- Модели ------------------------------------------------------------------------------
 
     def _render_model_button(self) -> None:
-        self.model_button.setText(self.chat.get("model") or "Выберите модель")
+        model = self._profile().get("model") or "Выберите модель"
+        self.model_button.setText(model)
+        self.model_button.setToolTip(model)
 
-    def _load_models(self) -> None:
-        self.models_error = ""
+    def _load_models(self, slot: str | None = None) -> None:
+        slot = slot or self.chat.get("profile", "basic")
+        self.models_errors[slot] = ""
+        profile = (self.settings.get("profiles") or {}).get(slot) or {}
+        base_url = (profile.get("baseUrl") or self.base_url).rstrip("/")
 
         def done(models: list[dict[str, Any]]) -> None:
-            self.models = models
-            self.models_error = ""
+            self.models[slot] = models
+            self.models_errors[slot] = ""
             self._sync_model_picker()
 
         def failed(err: Exception) -> None:
-            self.models = []
-            self.models_error = str(err)
+            self.models[slot] = []
+            self.models_errors[slot] = str(err)
             self._sync_model_picker()
 
         self._run_async(
-            list_models(self.client, base_url=self.base_url, api_key=self.vault.read()), done, failed
+            list_models(self.client, base_url=base_url, api_key=self.vault.read(slot)), done, failed
         )
 
     def _sync_model_picker(self) -> None:
-        if not self.has_key:
-            message = "Сначала укажите ключ в настройках."
+        slot = self.chat.get("profile", "basic")
+        if not self.has_keys[slot]:
+            message = "Сначала укажите ключ активного профиля в настройках."
         else:
-            message = self.models_error
+            message = self.models_errors[slot]
         self.model_picker.set_data(
-            models=self.models,
-            current=self.chat.get("model"),
+            models=self.models[slot],
+            current=self._profile().get("model"),
             favorites=self.settings.get("favorites") or [],
             show_all=bool(self.settings.get("showAllModels")),
             message=message,
@@ -702,18 +1327,26 @@ class MainWindow(QMainWindow):
             self.model_picker.hide()
             return
         self._sync_model_picker()
-        anchor = self.model_button.mapToGlobal(self.model_button.rect().bottomLeft())
-        anchor.setY(anchor.y() + 4)
+        anchor = self.model_button.mapToGlobal(self.model_button.rect().topLeft())
+        anchor.setY(anchor.y() - 4)
         self.model_picker.open_at(anchor)
-        if self.has_key and not self.models:
-            self._load_models()
+        slot = self.chat.get("profile", "basic")
+        if self.has_keys[slot] and not self.models[slot]:
+            self._load_models(slot)
 
     def choose_model(self, model_id: str) -> None:
+        slot = self.chat.get("profile", "basic")
+        profiles = deepcopy(self.settings.get("profiles") or {})
+        profiles.setdefault(slot, {})["model"] = model_id
+        changes: dict[str, Any] = {"profiles": profiles}
+        if slot == "basic":
+            changes["model"] = model_id
+        self.settings = self.store.update_settings(**changes)
+        self.chat.setdefault("profileModels", {})[slot] = model_id
         self.chat["model"] = model_id
-        self.settings = self.store.update_settings(model=model_id)
         if self.chat["messages"]:
             self._persist(self.chat)
-        self._render_model_button()
+        self._render_all()
         self.model_picker.hide()
         self.composer.editor.setFocus()
 
@@ -732,38 +1365,83 @@ class MainWindow(QMainWindow):
     # --- Настройки ---------------------------------------------------------------------------
 
     def open_settings(self) -> None:
-        self.settings_dialog.open_with(has_key=self.has_key, system_prompt=self.settings.get("systemPrompt") or "")
+        self.settings_dialog.open_with(
+            has_keys=self.has_keys, settings=self.settings, default_base_url=self.base_url
+        )
 
-    def _save_settings(self, key: str, system_prompt: str) -> None:
-        self.settings = self.store.update_settings(systemPrompt=system_prompt)
-        if not key:
-            self._close_settings()
-            return
+    def _save_settings(self, keys: dict[str, str], values: dict[str, Any]) -> None:
+        old_profiles = deepcopy(self.settings.get("profiles") or {})
+        self.settings = self.store.update_settings(**values)
+        self._apply_theme_preferences()
+        self._apply_scaled_sizes()
+        self.chat_view.reset()
+        profiles = self.settings.get("profiles") or {}
+        slot = self.chat.get("profile", "basic")
+        model = (profiles.get(slot) or {}).get("model")
+        self.chat.setdefault("profileModels", {})[slot] = model
+        self.chat["model"] = model
         try:
-            self.vault.write(key)
+            for profile_slot, key in keys.items():
+                if key:
+                    self.vault.write(key, profile_slot)
         except OSError as err:
             self.settings_dialog.show_error(str(err))
             return
-        self.has_key = True
+        self.has_keys = {name: bool(self.vault.read(name)) for name in ("basic", "strong")}
+        self._render_all()
+
+        changed = [
+            name for name in ("basic", "strong")
+            if self.has_keys[name] and (
+                keys.get(name)
+                or (old_profiles.get(name) or {}).get("baseUrl")
+                != (profiles.get(name) or {}).get("baseUrl")
+            )
+        ]
+        if not changed:
+            self._close_settings()
+            return
         self.settings_dialog.set_busy(True)
 
-        def done(models: list[dict[str, Any]]) -> None:
-            self.models = models
-            self.models_error = ""
+        async def validate() -> list[tuple[str, Any]]:
+            async def load(name: str) -> tuple[str, Any]:
+                profile = profiles.get(name) or {}
+                base_url = (profile.get("baseUrl") or self.base_url).rstrip("/")
+                try:
+                    return name, await list_models(
+                        self.client, base_url=base_url, api_key=self.vault.read(name)
+                    )
+                except Exception as err:  # noqa: BLE001 — ошибку показываем рядом с настройками
+                    return name, err
+
+            return await asyncio.gather(*(load(name) for name in changed))
+
+        def done(results: list[tuple[str, Any]]) -> None:
+            errors = []
+            for name, result in results:
+                if isinstance(result, Exception):
+                    self.models[name] = []
+                    self.models_errors[name] = str(result)
+                    title = "Основная модель" if name == "basic" else "Усиленная модель"
+                    errors.append(f"{title}: {result}")
+                else:
+                    self.models[name] = result
+                    self.models_errors[name] = ""
             self.settings_dialog.set_busy(False)
-            self._close_settings()
+            if errors:
+                self.settings_dialog.show_error("\n".join(errors))
+            else:
+                self._close_settings()
 
         def failed(err: Exception) -> None:
-            self.models_error = str(err)
             self.settings_dialog.set_busy(False)
             self.settings_dialog.show_error(str(err))
 
-        self._run_async(list_models(self.client, base_url=self.base_url, api_key=key), done, failed)
+        self._run_async(validate(), done, failed)
 
     def _close_settings(self) -> None:
         self.settings_dialog.accept()
-        if not self.chat["messages"]:
-            self._render_messages()
+        self._render_all()
         self.composer.editor.setFocus()
 
     # --- Завершение --------------------------------------------------------------------------

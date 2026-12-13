@@ -1,4 +1,4 @@
-"""Клиент единого OpenAI-совместимого API ProxyAPI.
+"""Клиент OpenAI-совместимых API ProxyAPI с адресом для каждого профиля.
 
 Документация: https://proxyapi.ru/docs/openai-compatible-api
 """
@@ -191,8 +191,14 @@ def _merge_tool_calls(message: dict[str, Any], deltas: list[dict[str, Any]]) -> 
         call_id = rest.pop("id", None)
         call_type = rest.pop("type", None)
         function = rest.pop("function", None) or {}
+        if not isinstance(function, dict) or (call_id is not None and not isinstance(call_id, str)):
+            raise ApiError("Некорректный вызов инструмента в потоке.")
 
+        if isinstance(index, bool) or (index is not None and not isinstance(index, int)):
+            raise ApiError("Некорректный индекс вызова инструмента.")
         if isinstance(index, int):
+            if not 0 <= index < 100:
+                raise ApiError("Индекс вызова инструмента вне допустимого диапазона.")
             slot = index
         elif call_id:
             slot = next((i for i, c in enumerate(calls) if c["id"] == call_id), len(calls))
@@ -226,40 +232,57 @@ async def stream_completion(
     body: dict[str, Any],
     on_text: Callable[[str], None] | None = None,
     retry_delays: Sequence[float] = RETRY_DELAYS,
-) -> tuple[dict[str, Any], str | None]:
-    """Выполняет потоковый запрос. Возвращает собранное сообщение и причину завершения."""
+) -> tuple[dict[str, Any], str | None, dict[str, Any]]:
+    """Выполняет потоковый запрос. Возвращает сообщение, причину завершения и usage."""
     response = await _send(
         client,
         "POST",
         f"{base_url}/chat/completions",
         api_key=api_key,
-        json_body={**body, "stream": True},
+        json_body={
+            **body,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        },
         retry_delays=retry_delays,
     )
 
     message: dict[str, Any] = {"role": "assistant"}
     finish_reason: str | None = None
     finished = False
+    usage: dict[str, Any] = {}
     try:
         async for event in parse_sse(response.aiter_bytes()):
+            if len(event) > 4_000_000:
+                raise ApiError("SSE-событие превышает допустимый размер.")
             if event.strip() == "[DONE]":
                 finished = True
                 break
             try:
                 chunk = json.loads(event)
-            except ValueError:
-                continue
+            except ValueError as err:
+                raise ApiError("Сервис вернул некорректное SSE-событие.") from err
+            if not isinstance(chunk, dict):
+                raise ApiError("Сервис вернул некорректный формат потока.")
+            if chunk.get("usage"):
+                usage = chunk["usage"]
             if chunk.get("error"):
                 error = chunk["error"]
                 text = error.get("message") if isinstance(error, dict) else str(error)
                 raise ApiError(text or "Сервис модели вернул ошибку")
             # В последнем фрагменте choices пуст: там только usage.
             choices = chunk.get("choices") or []
+            if not isinstance(choices, list):
+                raise ApiError("Некорректный список choices в потоке.")
             if not choices:
                 continue
             choice = choices[0]
+            if not isinstance(choice, dict):
+                raise ApiError("Некорректный choice в потоке.")
             delta = choice.get("delta")
             if delta:
+                if not isinstance(delta, dict):
+                    raise ApiError("Некорректная дельта в потоке.")
                 merge_delta(message, delta)
                 if delta.get("content") and on_text:
                     on_text(delta["content"])
@@ -278,4 +301,4 @@ async def stream_completion(
         message.pop("content", None)
     for call in message.get("tool_calls", []):
         call["function"]["arguments"] = call["function"]["arguments"] or "{}"
-    return message, finish_reason
+    return message, finish_reason, usage

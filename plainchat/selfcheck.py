@@ -101,12 +101,116 @@ def _check_keyvault() -> str:
     return "шифрование Windows работает"
 
 
+def _check_profiles() -> str:
+    from plainchat.core.keyvault import KeyVault
+    from plainchat.ui.settings_dialog import ProfileEditor
+
+    vault = KeyVault("api-key.dpapi")
+    assert vault.key_path("basic") != vault.key_path("strong")
+    editor = ProfileEditor("Проверка")
+    editor.set_data(
+        {
+            "baseUrl": "https://api.proxyapi.ru/openrouter/v1/",
+            "model": "anthropic/claude-sonnet-5-5",
+            "reasoningEffort": "high",
+        },
+        has_key=False,
+    )
+    profile = editor.value()
+    assert profile["baseUrl"] == "https://api.proxyapi.ru/openrouter/v1"
+    assert profile["model"] == "anthropic/claude-sonnet-5-5"
+    assert profile["reasoningEffort"] == "high"
+    editor.deleteLater()
+    return "у профилей разные адреса, ключи и произвольные идентификаторы моделей"
+
+
+def _check_agent() -> str:
+    from plainchat.core.agent_tools import (
+        _decode_edit, _match_newlines, _patched_text, tool_requires_approval,
+    )
+    from plainchat.core.context import tool_definitions
+
+    names = {tool["function"]["name"] for tool in tool_definitions([], False)}
+    assert {"web_search", "fetch_url"} <= names
+    assert "run_command" not in names
+    terminal_names = {
+        tool["function"]["name"]
+        for tool in tool_definitions(["C:\\"], False, {"allowTerminal": True})
+    }
+    assert "run_command" in terminal_names
+    assert tool_requires_approval("run_command", {}, {"agentMode": "never"})
+    assert tool_requires_approval(
+        "write_file", {"expected_sha256": "x"}, {"agentMode": "never"}
+    )
+    assert not tool_requires_approval("edit_file", {}, {"agentMode": "ask_when_needed"})
+    text, encoding, bom = _decode_edit(b"\xef\xbb\xbfone\r\ntwo\r\n")
+    assert bom and encoding == "utf-8" and _match_newlines(text, "x\ny") == "x\r\ny"
+    assert _patched_text("a=1\nb=2\n", [("a=1", "a=3"), ("b=2", "b=4")]) == "a=3\nb=4\n"
+    return "apply_patch, ревизии, кодировки, интернет и подтверждения работают"
+
+
+def _check_mcp() -> str:
+    from plainchat.core.mcp import _definition
+
+    definition, meta = _definition("fs", {
+        "name": "read_file",
+        "description": "Read",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    })
+    assert definition["function"]["name"] == "mcp__fs__read_file"
+    assert meta["readOnly"] and meta["tool"] == "read_file"
+    return "MCP tools/list преобразуется в OpenAI tools"
+
+
 def _check_markdown() -> str:
     from plainchat.core.markdown_render import render_markdown
 
     html = render_markdown("**a** https://example.com\n\n| x |\n|---|\n| y |").html
     assert "<strong>" in html and "<table" in html and 'href="https://example.com"' in html
     return "таблицы и ссылки работают"
+
+
+def _check_metering() -> str:
+    from plainchat.core.metering import Rates, Usage
+
+    usage = Usage.from_api({
+        "prompt_tokens": 105,
+        "completion_tokens": 20,
+        "prompt_tokens_details": {"cached_tokens": 40},
+        "cache_creation_input_tokens": 5,
+    })
+    assert usage == Usage(input=60, output=20, cache_read=40, cache_write=5)
+    cost = Rates(100, 200, 10, 150).cost(usage)
+    assert abs(cost - 0.01115) < 1e-9
+    return "usage, кэш и рублёвые тарифы рассчитываются"
+
+
+def _check_context() -> str:
+    from plainchat.core.context import TOOL_STUB, build_api_messages, strip_cache_control
+    from plainchat.core.project_files import context_relevance
+
+    assert context_relevance("app/src/main/AndroidManifest.xml") == 0
+    assert context_relevance("app/src/main/java/example/MainActivity.kt") == 1
+    assert context_relevance("app/src/main/res/values/strings.xml") == 2
+    assert context_relevance("README.md") == 3
+    assert context_relevance("app/build/outputs/app.apk") is None
+
+    exchange = [
+        {"role": "tool", "tool_call_id": str(number), "content": f"output {number}"}
+        for number in range(6)
+    ]
+    history = [{"id": "a", "role": "assistant", "text": "done", "exchange": exchange}]
+    files = [{"name": name, "text": "x" * 5000} for name in ("b.py", "a.py")]
+    messages = build_api_messages(history, "static", files=files, anthropic_cache=True)
+    assert messages[0]["role"] == "system"
+    assert 'name="a.py"' in messages[1]["content"][0]["text"]
+    assert 'name="b.py"' in messages[1]["content"][1]["text"]
+    assert messages[1]["content"][-1].get("cache_control")
+    assert sum(message.get("content") == TOOL_STUB for message in messages) == 2
+    cleaned = strip_cache_control(messages)
+    assert "cache_control" not in str(cleaned)
+    return "префикс, кэш, очистка tool_result и автовыбор файлов работают"
 
 
 def run(report_path: str, window_factory: Callable[[], Any]) -> int:
@@ -129,7 +233,12 @@ def run(report_path: str, window_factory: Callable[[], Any]) -> int:
         return f"окно {image.width()}x{image.height()}"
 
     check("documents", _check_documents)
+    check("metering", _check_metering)
+    check("context", _check_context)
     check("keyvault", _check_keyvault)
+    check("profiles", _check_profiles)
+    check("agent", _check_agent)
+    check("mcp", _check_mcp)
     check("markdown", _check_markdown)
     check("image_formats", _check_image_formats)
     check("translation", _check_translation)

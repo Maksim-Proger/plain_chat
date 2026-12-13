@@ -112,7 +112,7 @@ class ModelPicker(QFrame):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent, Qt.WindowType.Popup)
         self.setObjectName("modelPicker")
-        self.setFixedWidth(420)
+        self.setFixedWidth(theme.px(420))
         self.models: list[dict[str, Any]] = []
         self.current: str | None = None
         self.favorites: set[str] = set()
@@ -169,8 +169,16 @@ class ModelPicker(QFrame):
         self.search.clear()
         self.rebuild()
         window = self.parentWidget().window()
-        self.setFixedHeight(min(520, window.height() - 70))
-        self.move(anchor)
+        width = theme.px(420)
+        height = min(theme.px(520), max(240, window.height() - 70))
+        self.setFixedWidth(width)
+        self.setFixedHeight(height)
+        window_rect = QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
+        x = min(max(anchor.x(), window_rect.left() + 8), window_rect.right() - width - 8)
+        y = anchor.y() - height
+        if y < window_rect.top() + 8:
+            y = window_rect.top() + 8
+        self.move(x, y)
         self.show()
         self.search.setFocus()
 

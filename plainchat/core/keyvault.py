@@ -1,6 +1,6 @@
-"""Хранение ключа API, зашифрованного средствами Windows (DPAPI).
+"""Хранение ключей API, зашифрованных средствами Windows (DPAPI).
 
-Расшифровать файл может только та же учётная запись Windows на этом компьютере.
+Расшифровать файлы может только та же учётная запись Windows на этом компьютере.
 """
 
 from __future__ import annotations
@@ -53,15 +53,25 @@ class KeyVault:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
 
-    def read(self) -> str:
-        """Возвращает ключ или пустую строку, если ключа нет или его нельзя расшифровать."""
+    def key_path(self, slot: str = "basic") -> Path:
+        if slot == "basic":
+            return self.path
+        if slot == "strong":
+            return self.path.with_name(f"{self.path.stem}-strong{self.path.suffix}")
+        raise ValueError(f"Неизвестный профиль ключа: {slot}")
+
+    def read(self, slot: str = "basic") -> str:
+        """Возвращает ключ профиля; до отдельной настройки усиленный использует основной."""
+        path = self.key_path(slot)
+        if slot == "strong" and not path.exists():
+            path = self.path
         try:
-            return unprotect(self.path.read_bytes()).decode("utf-8")
+            return unprotect(path.read_bytes()).decode("utf-8")
         except (OSError, UnicodeDecodeError):
             return ""
 
-    def write(self, key: str) -> None:
-        self.path.write_bytes(protect(key.encode("utf-8")))
+    def write(self, key: str, slot: str = "basic") -> None:
+        self.key_path(slot).write_bytes(protect(key.encode("utf-8")))
 
-    def clear(self) -> None:
-        self.path.unlink(missing_ok=True)
+    def clear(self, slot: str = "basic") -> None:
+        self.key_path(slot).unlink(missing_ok=True)

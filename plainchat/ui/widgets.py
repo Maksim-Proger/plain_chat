@@ -6,8 +6,9 @@ import math
 from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl
-from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QPixmap, QTextDocument, QTextOption
+from PySide6.QtGui import QCursor, QDesktopServices, QFont, QGuiApplication, QPixmap, QTextDocument, QTextOption
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -25,6 +26,23 @@ from plainchat.core.markdown_render import render_markdown
 from . import theme
 
 SAFE_LINK_SCHEMES = {"http", "https", "mailto"}
+
+
+class PopupComboBox(QComboBox):
+    """Комбо, чей список не выходит за границы окна приложения."""
+
+    def showPopup(self) -> None:
+        super().showPopup()
+        popup = self.view().window()
+        window = self.window()
+        bounds = QRect(window.mapToGlobal(QPoint(0, 0)), window.size())
+        geometry = popup.frameGeometry()
+        x = min(max(geometry.x(), bounds.left() + 4), bounds.right() - geometry.width() - 4)
+        y = geometry.y()
+        if y + geometry.height() > bounds.bottom() - 4:
+            y = self.mapToGlobal(self.rect().topLeft()).y() - geometry.height() - 4
+        y = max(y, bounds.top() + 4)
+        popup.move(x, y)
 
 
 class ElidedLabel(QLabel):
@@ -174,6 +192,9 @@ class MarkdownView(QTextBrowser):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("markdown")
+        font = QFont(self.font())
+        font.setPointSizeF(theme.chat_font_size())
+        self.setFont(font)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setOpenLinks(False)
         self.setAcceptDrops(False)
@@ -221,6 +242,9 @@ class BubbleText(QTextBrowser):
     def __init__(self, text: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("bubble")
+        font = QFont(self.font())
+        font.setPointSizeF(theme.chat_font_size())
+        self.setFont(font)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setOpenLinks(False)
         self.setAcceptDrops(False)

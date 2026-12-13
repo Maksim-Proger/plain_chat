@@ -3,10 +3,13 @@
 Чаты лежат отдельными JSON-файлами, чтобы список открывался быстро даже с большими вложениями.
 
 Формат чата:
-    {"id", "title", "model", "folders": [путь], "createdAt", "updatedAt", "messages": [...]}
+    {"id", "title", "model", "profile", "profileModels", "folders", "selectedFiles", "summary",
+     "createdAt", "updatedAt", "messages": [...]}
 Сообщения:
     пользователь: {"id", "role": "user", "text", "attachments": [вложение из attachments.py]}
-    ассистент: {"id", "role": "assistant", "text", "model", "tools": [...], "pending"?, "error"?, "note"?}
+    ассистент: {"id", "role": "assistant", "text", "model", "tools": [...],
+                "exchange": [технические tool_calls/tool_result], "usageEntries": [...],
+                "pending"?, "error"?, "note"?, "excludedFromContext"?}
 """
 
 from __future__ import annotations
@@ -59,7 +62,12 @@ class Store:
 
     def list_chats(self) -> list[dict[str, Any]]:
         index = _read_json(self.index_file, None)
-        return index if isinstance(index, list) else self._rebuild_index()
+        if isinstance(index, list):
+            ids = [item.get("id") for item in index if isinstance(item, dict)]
+            actual = {path.stem for path in self.chats_dir.glob("*.json")}
+            if len(ids) == len(index) and len(ids) == len(set(ids)) and set(ids) == actual:
+                return index
+        return self._rebuild_index()
 
     def _rebuild_index(self) -> list[dict[str, Any]]:
         """Индекс потерян или повреждён: собираем его заново из файлов чатов."""

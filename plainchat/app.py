@@ -31,7 +31,7 @@ def default_data_dir() -> Path:
 
 
 def resolve_base_url() -> str:
-    """Подмена адреса работает только при запуске из исходников: готовая программа шлёт ключ лишь в ProxyAPI."""
+    """Адрес по умолчанию; каждый профиль может задать собственный в настройках."""
     if getattr(sys, "frozen", False):
         return DEFAULT_BASE_URL
     return os.environ.get("PLAINCHAT_BASE_URL") or DEFAULT_BASE_URL
