@@ -231,7 +231,7 @@ async def run_turn(
             label = describe_call(name, arguments)
             is_mcp = bool(mcp_manager and name in mcp_manager.meta)
             mutating = name in WRITE_TOOLS or name == TERMINAL_TOOL or (
-                is_mcp and not mcp_manager.meta[name]["readOnly"]
+                is_mcp and not mcp_manager.is_trusted_read_only(name)
             )
             event = {"type": "tool", "id": call["id"], "label": label, "mutating": mutating}
             started = False

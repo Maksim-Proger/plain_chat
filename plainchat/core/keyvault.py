@@ -1,4 +1,4 @@
-"""Хранение ключей API, зашифрованных средствами Windows (DPAPI).
+"""Хранение ключей API и секретных заголовков MCP, зашифрованных средствами Windows (DPAPI).
 
 Расшифровать файлы может только та же учётная запись Windows на этом компьютере.
 """
@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 from ctypes import wintypes
 from pathlib import Path
 
@@ -58,6 +59,8 @@ class KeyVault:
             return self.path
         if slot == "strong":
             return self.path.with_name(f"{self.path.stem}-strong{self.path.suffix}")
+        if re.fullmatch(r"mcp-[0-9a-f]{32}", slot):
+            return self.path.with_name(f"{slot}.dpapi")
         raise ValueError(f"Неизвестный профиль ключа: {slot}")
 
     def read(self, slot: str = "basic") -> str:

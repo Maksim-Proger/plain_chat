@@ -49,6 +49,8 @@ from plainchat.core.metering import (
     estimate_cost,
     estimate_request,
 )
+from plainchat.core.net_security import validate_endpoint_url
+from plainchat.core.mcp import protect_mcp_servers, runtime_mcp_servers
 from plainchat.core.project_files import (
     AUTO_SELECT_MAX_TOKENS,
     load_project_files,
@@ -63,6 +65,7 @@ from .chat_view import ChatView, pixmap_from_data_url
 from .composer import Composer
 from .model_picker import ModelPicker
 from .settings_dialog import SettingsDialog
+from .voice_window import VoiceWindow
 from .widgets import Chip, ElidedLabel
 
 MAX_IMAGE_SIDE = 2048
@@ -187,10 +190,15 @@ class MainWindow(QMainWindow):
         if not basic.get("model") and self.settings.get("model"):
             basic["model"] = self.settings["model"]
         self.settings["profiles"] = profiles
+        mcp_servers, migrated = protect_mcp_servers(self.settings.get("mcpServers"), self.vault)
+        if migrated:
+            self.settings["mcpServers"] = mcp_servers
+            self.store.update_settings(mcpServers=mcp_servers)
         self._apply_theme_preferences()
         self.has_keys = {slot: bool(vault.read(slot)) for slot in ("basic", "strong")}
         self.models: dict[str, list[dict[str, Any]]] = {"basic": [], "strong": []}
         self.models_errors: dict[str, str] = {"basic": "", "strong": ""}
+        self.voice_window: VoiceWindow | None = None
         self.chat_index = store.list_chats()
         self.chat_cache: dict[str, dict[str, Any]] = {}
         self.drafts: dict[str, Draft] = {}
@@ -287,6 +295,11 @@ class MainWindow(QMainWindow):
         self.project_tree.expand_requested.connect(self._project_expand)
         self.project_tree.auto_select_requested.connect(self.auto_select_project_files)
         self.project_tree.clear_requested.connect(self.clear_project_file_selection)
+
+        self.voice_button = QPushButton("Сравнение голосов")
+        self.voice_button.setObjectName("openVoice")
+        self.voice_button.clicked.connect(self.open_voice_comparison)
+        side.addWidget(self.voice_button)
 
         self.settings_button = QPushButton("Настройки")
         self.settings_button.setObjectName("openSettings")
@@ -982,6 +995,7 @@ class MainWindow(QMainWindow):
         self._persist(chat)
         turn_settings = deepcopy(self.settings)
         turn_settings["agentMode"] = chat.get("agentMode") or turn_settings.get("agentMode") or "ask"
+        turn_settings["mcpServers"] = runtime_mcp_servers(turn_settings.get("mcpServers"), self.vault)
         reasoning_effort = (
             chat.get("reasoningEffort")
             or profile.get("reasoningEffort")
@@ -1364,12 +1378,26 @@ class MainWindow(QMainWindow):
 
     # --- Настройки ---------------------------------------------------------------------------
 
+    def open_voice_comparison(self) -> None:
+        if self.voice_window is None:
+            self.voice_window = VoiceWindow(self.store.directory / "voice", self)
+        self.voice_window.show()
+        self.voice_window.raise_()
+        self.voice_window.activateWindow()
+
     def open_settings(self) -> None:
         self.settings_dialog.open_with(
             has_keys=self.has_keys, settings=self.settings, default_base_url=self.base_url
         )
 
     def _save_settings(self, keys: dict[str, str], values: dict[str, Any]) -> None:
+        try:
+            for profile in values["profiles"].values():
+                validate_endpoint_url(profile["baseUrl"])
+        except ValueError as error:
+            self.settings_dialog.show_error(str(error))
+            return
+        values["mcpServers"], _ = protect_mcp_servers(values.get("mcpServers"), self.vault)
         old_profiles = deepcopy(self.settings.get("profiles") or {})
         self.settings = self.store.update_settings(**values)
         self._apply_theme_preferences()
@@ -1464,6 +1492,8 @@ class MainWindow(QMainWindow):
         except OSError:
             pass  # Сбой сохранения при выходе не должен мешать закрытию.
         self.streams.clear()
+        if self.voice_window is not None:
+            self.voice_window.shut_down()
         try:
             self.runner.submit(self.client.aclose()).result(2)
         except (concurrent.futures.TimeoutError, RuntimeError):

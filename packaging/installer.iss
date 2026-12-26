@@ -1,7 +1,7 @@
 ﻿; Инсталлятор Windows. Запускается из packaging/build.ps1.
 ; Ставится для текущего пользователя и не требует прав администратора.
 
-#define AppVersion "2.0.0"
+#define AppVersion "2.1.0"
 
 [Setup]
 AppId={{6F2C1E7A-5B3D-4C8E-9A41-3D7E2B1C0F52}

@@ -141,11 +141,11 @@ def _stylesheet() -> str:
     #chatRowTitle {{ background: transparent; color: {c['text']}; }}
     #chatDelete, #chipRemove {{ background: transparent; border: 0; border-radius: 4px; }}
     #chatDelete:hover, #chipRemove:hover {{ background: {c['soft']}; }}
-    #openSettings {{
+    #openVoice, #openSettings {{
         background: transparent; border: 0; border-top: 1px solid {c['border']};
         color: {c['muted']}; padding: 11px 16px; text-align: left;
     }}
-    #openSettings:hover {{ color: {c['text']}; }}
+    #openVoice:hover, #openSettings:hover {{ color: {c['text']}; }}
 
     #modelButton {{
         background: transparent; border: 0; border-radius: 6px;

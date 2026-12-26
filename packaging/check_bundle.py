@@ -1,7 +1,7 @@
 """Проверяет, что собранной программе не нужно ничего извне.
 
-Смотрит таблицу импорта каждого .exe, .dll и .pyd в папке сборки. Любая нужная DLL должна либо лежать
-в самой программе, либо входить в состав Windows. Иначе на другом компьютере программа не запустится.
+Смотрит таблицу импорта каждого .exe, .dll и .pyd в папке сборки. Любая нужная DLL должна лежать
+в самой программе, входить в состав Windows или предоставляться драйвером NVIDIA для CUDA.
 """
 
 from __future__ import annotations
@@ -11,11 +11,12 @@ from pathlib import Path
 
 import pefile
 
-# Библиотеки, которые есть в любой Windows 10 и 11.
+# Системные библиотеки Windows и nvcuda.dll из установленного драйвера NVIDIA.
 WINDOWS_DLLS = {
     "advapi32.dll", "authz.dll", "bcrypt.dll", "bcryptprimitives.dll", "cabinet.dll", "cfgmgr32.dll", "comctl32.dll",
     "comdlg32.dll", "crypt32.dll", "cryptui.dll", "d2d1.dll", "d3d9.dll", "d3d11.dll", "d3d12.dll", "dbghelp.dll", "dcomp.dll",
     "dnsapi.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll", "dxva2.dll", "gdi32.dll", "gdiplus.dll", "imm32.dll", "iphlpapi.dll",
+    "combase.dll", "imagehlp.dll", "nvcuda.dll",
     "kernel32.dll", "kernelbase.dll", "mpr.dll", "msi.dll", "msimg32.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll",
     "ole32.dll", "oleacc.dll", "oleaut32.dll", "opengl32.dll", "pdh.dll", "powrprof.dll", "propsys.dll", "psapi.dll",
     "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll", "sspicli.dll",
@@ -61,7 +62,7 @@ def main() -> int:
         for dll, users in sorted(missing.items()):
             print(f"  {dll}: нужна для {', '.join(users[:4])}")
         return 1
-    print("Внешних зависимостей нет: всё нужное лежит внутри программы или входит в Windows.")
+    print("Всё нужное лежит внутри программы, входит в Windows или предоставляется драйвером NVIDIA.")
     return 0
 
 
