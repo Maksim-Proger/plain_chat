@@ -27,6 +27,7 @@ htmlcov/
 Thumbs.db
 
 # Артефакты сборки и дистрибуции
+.tools/
 build/
 dist/
 *.egg-info/

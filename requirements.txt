@@ -1,6 +1,16 @@
+--extra-index-url https://download.pytorch.org/whl/cu128
 PySide6-Essentials==6.12.0
+PySide6-Addons==6.12.0
 httpx==0.28.1
 truststore==0.10.5
 markdown-it-py==4.2.0
 linkify-it-py==2.2.0
-pypdf==6.21.4
+pypdf==7.2.0
+torch==2.8.0+cu128
+torchaudio==2.8.0+cu128
+torchvision==0.23.0+cu128
+onnxruntime==1.23.2
+soundfile==0.13.1
+requests==2.32.5
+speechbrain==1.0.3
+audio-separator==0.49.2

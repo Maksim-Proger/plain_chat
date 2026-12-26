@@ -16,6 +16,8 @@ from typing import Any
 import httpx
 import truststore
 
+from .net_security import validate_endpoint_url
+
 DEFAULT_BASE_URL = "https://api.proxyapi.ru/v1"
 RETRY_DELAYS = (1.0, 2.0, 4.0)
 RETRYABLE_STATUSES = {429, 502}
@@ -94,6 +96,10 @@ async def _send(
     retry_delays: Sequence[float] = RETRY_DELAYS,
 ) -> httpx.Response:
     """Отправляет запрос и возвращает открытый ответ. Закрыть его должен вызывающий код."""
+    try:
+        validate_endpoint_url(url)
+    except ValueError as error:
+        raise ApiError(str(error)) from error
     attempt = 0
     while True:
         request = client.build_request(

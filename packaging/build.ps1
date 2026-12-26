@@ -1,8 +1,7 @@
 ﻿# Собирает инсталлятор: dist\PlainChat-Setup-<версия>.exe
 # Запуск из корня проекта: powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 #
-# Для последнего шага нужен Inno Setup (https://jrsoftware.org/isdl.php). Он нужен только
-# для сборки инсталлятора: для работы готовой программы ничего из этого не требуется.
+# Python 3.12 и модель скачиваются в .tools. Inno Setup нужен только для последнего шага.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -10,6 +9,7 @@ Set-Location $root
 
 $python = Join-Path $root '.venv\Scripts\python.exe'
 $tools = Join-Path $root '.tools'
+$buildPython = Join-Path $tools 'python-3.12.10\tools\python.exe'
 $iscc = @(
     (Join-Path $tools 'inno\ISCC.exe'),
     (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup *\ISCC.exe'),
@@ -23,11 +23,16 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "Команда завершилась с кодом ${LASTEXITCODE}: $File $Arguments" }
 }
 
-if (-not (Test-Path $python)) {
-    Invoke-Checked 'python' @('-m', 'venv', '.venv')
-    Invoke-Checked $python @('-m', 'pip', 'install', '--quiet', '-r', 'requirements-dev.txt')
+if (-not (Test-Path $buildPython)) {
+    Invoke-Checked 'python' @('packaging\bootstrap_python.py')
 }
-
+if (-not (Test-Path $python)) {
+    Invoke-Checked $buildPython @('-m', 'venv', '.venv')
+}
+Invoke-Checked $python @('-c', "import sys; assert sys.version_info[:2] == (3, 12), 'Для сборки нужен Python 3.12: удалите старую папку .venv'")
+Invoke-Checked $python @('-m', 'pip', 'install', '--disable-pip-version-check', '--quiet', '-r', 'requirements-dev.txt')
+Invoke-Checked $python @('packaging\fetch_voice_model.py')
+Invoke-Checked $python @('packaging\fetch_vocal_model.py')
 Invoke-Checked $python @('-c', "from PIL import Image; Image.open('plainchat/assets/icon.png').save('packaging/icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])")
 
 # Кэш PyInstaller тоже держим внутри проекта.

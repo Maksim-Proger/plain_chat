@@ -9,10 +9,13 @@ import shlex
 import ssl
 import subprocess
 import threading
+import uuid
 from typing import Any
 
 import httpx
 import truststore
+
+from .net_security import validate_endpoint_url
 
 PROTOCOL_VERSION = "2024-11-05"
 REQUEST_TIMEOUT = 30.0
@@ -101,8 +104,15 @@ class _StdioTransport:
 class _HttpTransport:
     def __init__(self, config: dict[str, Any]) -> None:
         self.url = config.get("url")
-        if not isinstance(self.url, str) or not self.url.startswith(("http://", "https://")):
+        if not isinstance(self.url, str):
             raise McpError("У HTTP-сервера не задан корректный url.")
+        try:
+            validate_endpoint_url(
+                self.url,
+                allow_insecure_http=bool(config.get("allowInsecureHttp")),
+            )
+        except ValueError as error:
+            raise McpError(str(error)) from error
         headers = config.get("headers") or {}
         if not isinstance(headers, dict):
             raise McpError("headers должен быть объектом.")
@@ -171,7 +181,7 @@ class _Session:
             result = self.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "PlainChat", "version": "2.0.0"},
+                "clientInfo": {"name": "PlainChat", "version": "2.1.0"},
             })
             if "result" not in result:
                 raise McpError("MCP initialize не вернул result.")
@@ -238,9 +248,12 @@ class McpManager:
                 self.errors.append(f"{server}: {err}")
         return definitions
 
-    def requires_approval(self, name: str, settings: dict[str, Any]) -> bool:
+    def is_trusted_read_only(self, name: str) -> bool:
         meta = self.meta.get(name) or {}
-        if meta.get("readOnly"):
+        return bool(meta.get("readOnly") and (meta.get("config") or {}).get("trustedReadOnly") is True)
+
+    def requires_approval(self, name: str, settings: dict[str, Any]) -> bool:
+        if self.is_trusted_read_only(name):
             return False
         return settings.get("agentMode") != "never"
 
@@ -268,3 +281,47 @@ class McpManager:
             parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
         text = "\n".join(parts)[:20_000] or "MCP-инструмент завершён без текстового результата."
         return not bool(result.get("isError")), text
+
+
+def protect_mcp_servers(servers: Any, vault: Any) -> tuple[list[Any], bool]:
+    protected = []
+    changed = False
+    for item in servers if isinstance(servers, list) else []:
+        if not isinstance(item, dict):
+            protected.append(item)
+            continue
+        server = dict(item)
+        headers = server.get("headers")
+        if isinstance(headers, dict):
+            secret_ref = server.get("secretRef")
+            if headers:
+                if not isinstance(secret_ref, str) or not re.fullmatch(r"mcp-[0-9a-f]{32}", secret_ref):
+                    secret_ref = f"mcp-{uuid.uuid4().hex}"
+                    server["secretRef"] = secret_ref
+                vault.write(json.dumps(headers, ensure_ascii=False), secret_ref)
+            else:
+                if isinstance(secret_ref, str):
+                    vault.clear(secret_ref)
+                server.pop("secretRef", None)
+            server.pop("headers")
+            changed = True
+        protected.append(server)
+    return protected, changed
+
+
+def runtime_mcp_servers(servers: Any, vault: Any) -> list[Any]:
+    runtime = []
+    for item in servers if isinstance(servers, list) else []:
+        if not isinstance(item, dict):
+            runtime.append(item)
+            continue
+        server = dict(item)
+        secret_ref = server.pop("secretRef", None)
+        if isinstance(secret_ref, str):
+            try:
+                headers = json.loads(vault.read(secret_ref) or "{}")
+            except ValueError:
+                headers = {}
+            server["headers"] = headers if isinstance(headers, dict) else {}
+        runtime.append(server)
+    return runtime

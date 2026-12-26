@@ -150,7 +150,8 @@ def _check_agent() -> str:
 
 
 def _check_mcp() -> str:
-    from plainchat.core.mcp import _definition
+    from plainchat.core.mcp import McpManager, _definition, protect_mcp_servers, runtime_mcp_servers
+    from plainchat.core.net_security import validate_endpoint_url
 
     definition, meta = _definition("fs", {
         "name": "read_file",
@@ -158,9 +159,46 @@ def _check_mcp() -> str:
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True},
     })
-    assert definition["function"]["name"] == "mcp__fs__read_file"
+    name = definition["function"]["name"]
+    assert name == "mcp__fs__read_file"
     assert meta["readOnly"] and meta["tool"] == "read_file"
-    return "MCP tools/list преобразуется в OpenAI tools"
+    manager = McpManager([])
+    manager.meta[name] = {**meta, "config": {}}
+    assert manager.requires_approval(name, {"agentMode": "ask"})
+    manager.meta[name]["config"]["trustedReadOnly"] = True
+    assert not manager.requires_approval(name, {"agentMode": "ask"})
+
+    class MemoryVault:
+        def __init__(self) -> None:
+            self.values = {}
+
+        def write(self, value: str, slot: str) -> None:
+            self.values[slot] = value
+
+        def read(self, slot: str) -> str:
+            return self.values.get(slot, "")
+
+        def clear(self, slot: str) -> None:
+            self.values.pop(slot, None)
+
+    vault = MemoryVault()
+    protected, changed = protect_mcp_servers(
+        [{"name": "remote", "headers": {"Authorization": "Bearer test-token"}}], vault
+    )
+    assert changed and "headers" not in protected[0] and "test-token" not in str(protected)
+    runtime = runtime_mcp_servers(protected, vault)
+    assert runtime[0]["headers"]["Authorization"] == "Bearer test-token"
+    validate_endpoint_url("https://example.com")
+    validate_endpoint_url("http://127.0.0.1")
+    validate_endpoint_url("http://example.com", allow_insecure_http=True)
+    for url in ("http://example.com", "ftp://example.com"):
+        try:
+            validate_endpoint_url(url)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Небезопасный адрес принят: {url}")
+    return "MCP tools/list, подтверждения, HTTPS и DPAPI-ссылки на секреты работают"
 
 
 def _check_markdown() -> str:
@@ -169,6 +207,58 @@ def _check_markdown() -> str:
     html = render_markdown("**a** https://example.com\n\n| x |\n|---|\n| y |").html
     assert "<strong>" in html and "<table" in html and 'href="https://example.com"' in html
     return "таблицы и ссылки работают"
+
+
+def _check_voice(report_directory: Path) -> str:
+    import array
+    import math
+    import tempfile
+    import wave
+
+    from plainchat.core.audio_trim import export_clip, load_audio_peaks
+    from plainchat.core.vocal_separate import DEFAULT_MODEL, vocal_model_directory
+    from plainchat.core.voice_compare import ComparisonReport, MODEL_FILES, VoiceComparisonEngine, model_directory
+
+    directory = model_directory()
+    missing = [name for name in MODEL_FILES if not (directory / name).is_file()]
+    assert not missing, f"нет файлов модели: {missing}"
+    vocal_directory = vocal_model_directory()
+    assert (vocal_directory / DEFAULT_MODEL).is_file(), "нет модели BS-RoFormer"
+    assert (vocal_directory / DEFAULT_MODEL.replace(".ckpt", ".yaml")).is_file(), "нет конфигурации BS-RoFormer"
+    report = ComparisonReport(3, 3, 0.6, 0.5, 0.7, "CPU", 1.0)
+    assert report.pair_count == 9 and report.verdict == "Скорее один голос"
+    assert "0.6000" in report.as_text()
+
+    def write_wav(path: Path, scale: float) -> None:
+        samples = array.array("h", (
+            int(12000 * scale * (math.sin(2 * math.pi * 220 * index / 16000)
+            + 0.3 * math.sin(2 * math.pi * 440 * index / 16000)))
+            for index in range(32000)
+        ))
+        if sys.byteorder != "little":
+            samples.byteswap()
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(16000)
+            output.writeframes(samples.tobytes())
+
+    with tempfile.TemporaryDirectory(prefix="voice-check-", dir=report_directory) as temporary:
+        work = Path(temporary)
+        reference = work / "reference.wav"
+        target = work / "target.wav"
+        write_wav(reference, 1.0)
+        write_wav(target, 0.9)
+        peaks = load_audio_peaks(reference)
+        assert len(peaks.minima) > 1 and abs(peaks.duration - 2.0) < 0.001
+        clip = export_clip(reference, work / "clip.wav", 0.25, 1.75)
+        import soundfile
+
+        with soundfile.SoundFile(str(clip)) as exported:
+            assert exported.samplerate == 16000 and exported.channels == 1 and exported.frames == 24000
+        result = VoiceComparisonEngine(work / "cache").compare([reference], [target])
+        assert result.score > 0.99, result.score
+    return f"реальный инференс ECAPA-TDNN: {result.score:.4f}, {result.device_name}; обрезка WAV работает"
 
 
 def _check_metering() -> str:
@@ -230,7 +320,44 @@ def run(report_path: str, window_factory: Callable[[], Any]) -> int:
         screenshot = Path(report_path).with_suffix(".png")
         window.grab().save(str(screenshot))
         window.shut_down()
+        window.close()
+        window.deleteLater()
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.processEvents()
         return f"окно {image.width()}x{image.height()}"
+
+    def check_voice_window() -> str:
+        from plainchat.ui.voice_window import VoiceWindow
+
+        window = VoiceWindow(Path(report_path).parent / "voice-check")
+        image = window.grab().toImage()
+        assert image.width() > 0 and window.reference_list.count() == 0
+        window.shut_down()
+        window.close()
+        window.deleteLater()
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.processEvents()
+        return f"окно сравнения голосов {image.width()}x{image.height()}"
+
+    def check_trim_window() -> str:
+        from plainchat.ui.audio_trim_window import AudioTrimWindow
+
+        window = AudioTrimWindow(
+            Path(report_path).parent / "trim-check",
+            add_reference=lambda _path: True,
+            add_target=lambda _path: True,
+        )
+        image = window.grab().toImage()
+        assert image.width() > 0 and not window.download_button.isEnabled()
+        window.shut_down()
+        window.close()
+        window.deleteLater()
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.processEvents()
+        return f"окно обрезки аудио {image.width()}x{image.height()}"
 
     check("documents", _check_documents)
     check("metering", _check_metering)
@@ -242,6 +369,9 @@ def run(report_path: str, window_factory: Callable[[], Any]) -> int:
     check("markdown", _check_markdown)
     check("image_formats", _check_image_formats)
     check("translation", _check_translation)
+    check("voice", lambda: _check_voice(Path(report_path).resolve().parent))
+    check("voice_window", check_voice_window)
+    check("trim_window", check_trim_window)
     check("window", check_window)
     check("network", _check_network)
 
